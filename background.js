@@ -1,148 +1,267 @@
-chrome.runtime.onInstalled.addListener(function (details) {
-  chrome.storage.local.clear()
-  chrome.storage.local.set({
-    config: [],
-  });
+const configRefreshAlarm = "config-refresh";
+const pauseExpiryAlarm = "pause-expiry";
+const configLockName = "social-feed-blocker-config";
+const pauseLockName = "social-feed-blocker-pause";
+const configRefreshIntervalMinutes = 24 * 60;
+const devLocalConfigTxt = false; // set to true for local config.txt file
+let configInitialized = false;
 
-  // Call initConfig when the extension is installed.
-  initConfig();
-});
-
-// redirect to subscriptions page for youtube, but only if enabled in config
-chrome.webNavigation.onCompleted.addListener(function (details) {
-  if (details.url === "https://www.youtube.com/" ||
-    details.url === "https://youtube.com/") {
-
-    // Check if redirection is enabled in the config
-    chrome.storage.local.get(["config", "pausedTill"], ({ config, pausedTill }) => {
-      const currentTimestamp = new Date().getTime();
-      if (pausedTill && pausedTill > currentTimestamp) {
-        // Blocker is paused, do not redirect
-        return;
-      }
-
-      if (!config) return;
-
-      const youtubeConfig = config.find(site => site.domain === "youtube.com");
-      if (!youtubeConfig) return;
-
-      const redirectConfig = youtubeConfig.selectors.find(s => s.name === "redirect home to subscriptions");
-      if (redirectConfig && redirectConfig.selected) {
-        // Only redirect if the option is enabled
-        chrome.tabs.update(details.tabId, {
-          url: "https://www.youtube.com/feed/subscriptions"
-        });
+function storageGet(keys) {
+  return new Promise((resolve, reject) => {
+    chrome.storage.local.get(keys, (result) => {
+      const error = chrome.runtime.lastError;
+      if (error) {
+        reject(new Error(error.message));
+      } else {
+        resolve(result);
       }
     });
-  }
-}, {
-  url: [{
-    hostContains: "youtube.com",
-    pathEquals: "/"
-  }]
-});
-
-
-const devLocalConfigTxt = false; // set to true for local config.txt file
-
-function initConfig() {
-  chrome.storage.local.get((store) => {
-    // Get the latest config from the server.
-    fetch(
-      devLocalConfigTxt
-        ? `./config.txt`
-        : `https://raw.githubusercontent.com/ganganimaulik/social-feed-blocker/master/config.txt`
-    )
-      .then((res) => res.text())
-      .then((res) => {
-        let config = JSON.parse(res);
-
-        console.log("store.config", store.config);
-        // match store.config with config and update new config selected values
-        if (store.config) {
-          config = config.map((c) => {
-            const storeConfig = store.config.find((sc) => sc.name == c.name);
-            if (storeConfig) {
-              const selectors = c.selectors.map((s) => {
-                const storeSelector = storeConfig.selectors.find(
-                  (ss) => ss.name == s.name
-                );
-                if (storeSelector) {
-                  return {
-                    ...s,
-                    selected: storeSelector.selected,
-                  };
-                }
-                return {
-                  ...s,
-                  selected: !(s?.default === false),
-                };
-              });
-              c.selected = storeConfig.selected;
-              return {
-                ...c,
-                selectors,
-              };
-            }
-            c.selected = true;
-            c.selectors = c.selectors.map((s) => {
-              return {
-                ...s,
-                selected: true,
-              };
-            });
-            return c;
-          });
-        }
-        console.log("config", config);
-        // Store the latest config in the local storage.
-        chrome.storage.local.set({ config }, () => { });
-      })
-      .catch((err) => console.log(err));
   });
-  // Call initConfig every 24 hours.
-  setTimeout(initConfig, 24 * 3600 * 100);
 }
 
-// Call initConfig when the extension is reloaded.
-initConfig();
+function storageSet(values) {
+  return new Promise((resolve, reject) => {
+    chrome.storage.local.set(values, () => {
+      const error = chrome.runtime.lastError;
+      if (error) {
+        reject(new Error(error.message));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
 
+// The popup and service worker use the same origin-wide lock so their whole-config
+// read/modify/write operations cannot overwrite each other's recent changes.
+function withConfigLock(callback) {
+  return navigator.locks.request(configLockName, callback);
+}
 
-// Check pause timer status every second
-setInterval(() => {
-  chrome.storage.local.get(["pausedTill", "config"], (data) => {
-    const { pausedTill, config } = data;
+function withPauseLock(callback) {
+  return navigator.locks.request(pauseLockName, callback);
+}
 
-    if (!pausedTill || !config) return;
+async function fetchConfig(url) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Config request failed with status ${response.status}`);
+  }
 
-    const pausedTillTimestamp = parseInt(pausedTill);
-    const currentTime = new Date().getTime();
+  const config = await response.json();
+  if (!Array.isArray(config)) {
+    throw new Error("Config response must be an array");
+  }
+  return config;
+}
 
-    // Check if timer just expired (within the last second)
-    if (pausedTillTimestamp > 0 &&
-      pausedTillTimestamp <= currentTime &&
-      pausedTillTimestamp > currentTime - 1000) {
-      // console.log("Timer expired in background script, reloading matching tabs");
+function mergeConfig(latestConfig, storedConfig) {
+  const savedConfig = Array.isArray(storedConfig) ? storedConfig : [];
 
-      // // Find all tabs that match domains in the config
-      // chrome.tabs.query({}, (tabs) => {
-      //   tabs.forEach(tab => {
-      //     try {
-      //       if (!tab.url) return;
-      //       const tabUrl = new URL(tab.url);
+  return latestConfig.map((latestSite) => {
+    const savedSite = savedConfig.find((site) => site.name === latestSite.name);
+    const savedSelectors = Array.isArray(savedSite?.selectors)
+      ? savedSite.selectors
+      : [];
+    const siteWasDisabled = Boolean(savedSite) && (
+      savedSelectors.length > 0
+        ? !savedSelectors.some((selector) => selector.selected)
+        : savedSite.selected === false
+    );
+    const latestSelectors = Array.isArray(latestSite.selectors)
+      ? latestSite.selectors
+      : [];
 
-      //       // Check if the tab URL matches any domain in config
-      //       const matchingConfig = config.find(site =>
-      //         tabUrl.hostname.includes(site.domain));
+    const selectors = latestSelectors.map((latestSelector) => {
+      const savedSelector = savedSelectors.find(
+        (selector) => selector.name === latestSelector.name
+      );
 
-      //       if (matchingConfig) {
-      //         chrome.tabs.reload(tab.id);
-      //       }
-      //     } catch (e) {
-      //       console.error("Error processing tab:", e);
-      //     }
-      //   });
-      // });
+      return {
+        ...latestSelector,
+        selected:
+          typeof savedSelector?.selected === "boolean"
+            ? savedSelector.selected
+            : siteWasDisabled
+              ? false
+              : latestSelector.default !== false,
+      };
+    });
+
+    return {
+      ...latestSite,
+      // Keep the parent state consistent with its children, including when
+      // repairing state saved by older versions of the popup.
+      selected: selectors.some((selector) => selector.selected),
+      selectors,
+    };
+  });
+}
+
+async function ensureBundledConfig() {
+  await withConfigLock(async () => {
+    const { config } = await storageGet("config");
+    if (Array.isArray(config) && config.length > 0) return;
+
+    // config.txt is packaged with the extension, so a fresh install also works
+    // when GitHub is slow or unavailable.
+    const bundledConfig = await fetchConfig("./config.txt");
+    await storageSet({ config: mergeConfig(bundledConfig) });
+  });
+}
+
+async function refreshConfig() {
+  const latestConfig = await fetchConfig(
+    devLocalConfigTxt
+      ? "./config.txt"
+      : "https://raw.githubusercontent.com/ganganimaulik/social-feed-blocker/master/config.txt"
+  );
+
+  // Do not hold the lock during the network request. Read the latest stored
+  // values only after fetching, then merge and write atomically under the lock.
+  await withConfigLock(async () => {
+    const { config: storedConfig } = await storageGet("config");
+    await storageSet({ config: mergeConfig(latestConfig, storedConfig) });
+  });
+}
+
+async function initializeConfig() {
+  try {
+    await ensureBundledConfig();
+  } catch (error) {
+    console.error("Failed to initialize bundled config:", error);
+  }
+
+  try {
+    await refreshConfig();
+  } catch (error) {
+    console.error("Failed to refresh config:", error);
+  }
+
+  configInitialized = true;
+}
+
+function syncPauseAlarm() {
+  // Popup pause writes and all alarm reconciliation share this lock. Otherwise
+  // an old startup/alarm snapshot could clear a newly extended pause.
+  return withPauseLock(async () => {
+    const { pausedTill } = await storageGet("pausedTill");
+    const pausedTillTimestamp = Number(pausedTill) || 0;
+
+    if (pausedTillTimestamp > Date.now()) {
+      chrome.alarms.create(pauseExpiryAlarm, { when: pausedTillTimestamp });
+    } else {
+      chrome.alarms.clear(pauseExpiryAlarm);
+      if (pausedTillTimestamp > 0) {
+        // Notify every open content script that an expired pause has ended.
+        await storageSet({ pausedTill: 0 });
+      }
     }
   });
-}, 1000);
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !changes.pausedTill) return;
+
+  // Read the current value under the lock instead of acting on a potentially
+  // stale event value when multiple pause/start changes arrive together.
+  syncPauseAlarm().catch((error) => {
+    console.error("Failed to synchronize pause alarm:", error);
+  });
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === configRefreshAlarm) {
+    // A worker started by this alarm already refreshes during initialization.
+    if (configInitialized) {
+      refreshConfig().catch((error) => {
+        console.error("Failed to refresh config:", error);
+      });
+    }
+    return;
+  }
+
+  if (alarm.name === pauseExpiryAlarm) {
+    syncPauseAlarm().catch((error) => {
+      console.error("Failed to resume after pause:", error);
+    });
+  }
+});
+
+function matchesHostname(hostname, domain) {
+  const normalizedHostname = hostname.toLowerCase().replace(/\.$/, "");
+  const normalizedDomain = domain.toLowerCase().replace(/\.$/, "");
+  return normalizedHostname === normalizedDomain ||
+    normalizedHostname.endsWith(`.${normalizedDomain}`);
+}
+
+function redirectYouTubeHome(details) {
+  if (details.frameId !== 0) return;
+
+  const url = new URL(details.url);
+  if (url.pathname !== "/" || !matchesHostname(url.hostname, "youtube.com")) return;
+
+  chrome.storage.local.get(["config", "pausedTill"], ({ config, pausedTill }) => {
+    const pausedTillTimestamp = Number(pausedTill) || 0;
+    if (pausedTillTimestamp > Date.now() || !Array.isArray(config)) return;
+
+    const youtubeConfig = config.find((site) => site.domain === "youtube.com");
+    const redirectConfig = youtubeConfig?.selectors?.find(
+      (selector) => selector.name === "redirect home to subscriptions"
+    );
+
+    if (redirectConfig?.selected) {
+      chrome.tabs.update(details.tabId, {
+        url: "https://www.youtube.com/feed/subscriptions",
+      }, () => {
+        // The tab may have closed while storage was being read.
+        void chrome.runtime.lastError;
+      });
+    }
+  });
+}
+
+chrome.webNavigation.onCompleted.addListener(redirectYouTubeHome, {
+  url: [{ hostSuffix: "youtube.com", pathEquals: "/" }],
+});
+
+// Content scripts run in isolated worlds, so patching the page's History API
+// there does not observe SPA navigation. Forward the browser's reliable event.
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+  if (details.frameId !== 0) return;
+
+  const hostname = new URL(details.url).hostname;
+  const isSupportedSite =
+    matchesHostname(hostname, "youtube.com") ||
+    matchesHostname(hostname, "x.com") ||
+    matchesHostname(hostname, "twitter.com");
+  if (!isSupportedSite) return;
+
+  chrome.tabs.sendMessage(
+    details.tabId,
+    { type: "social-feed-blocker:navigation", url: details.url },
+    () => {
+      // A tab can navigate before its content script is ready.
+      void chrome.runtime.lastError;
+    }
+  );
+}, {
+  url: [
+    { hostSuffix: "youtube.com" },
+    { hostSuffix: "x.com" },
+    { hostSuffix: "twitter.com" },
+  ],
+});
+
+chrome.alarms.get(configRefreshAlarm, (alarm) => {
+  if (!alarm) {
+    chrome.alarms.create(configRefreshAlarm, {
+      periodInMinutes: configRefreshIntervalMinutes,
+    });
+  }
+});
+
+initializeConfig();
+syncPauseAlarm().catch((error) => {
+  console.error("Failed to synchronize pause alarm:", error);
+});

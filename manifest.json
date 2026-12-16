@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Social Feeds Blocker",
   "description": "Block your social media feeds and get back to work.",
-  "version": "0.0.13",
-  "permissions": ["storage", "webNavigation", "tabs"],
+  "version": "0.0.14",
+  "permissions": ["storage", "webNavigation", "tabs", "alarms"],
   "icons": {
     "16": "assets/icons/png/16x16.png",
     "48": "assets/icons/png/48x48.png",
@@ -36,8 +36,9 @@
       "js": ["blocker.js"]
     },
     {
-      "matches": ["*://www.youtube.com/*"],
-      "js": ["youtube-redirect.js"]
+      "matches": ["*://*.youtube.com/*"],
+      "js": ["youtube-redirect.js"],
+      "run_at": "document_start"
     },
     {
       "matches": [

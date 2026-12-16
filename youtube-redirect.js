@@ -1,91 +1,75 @@
-// Check if the redirect configuration is enabled
 let redirectEnabled = false;
-// Timestamp until which the blocker is paused (0 when not paused)
 let pausedTill = 0;
 
-chrome.storage.local.get(["config", "pausedTill"], (store) => {
-    pausedTill = store.pausedTill || 0;
-
-    const config = store.config;
-    if (!config) return;
-
-    const youtubeConfig = config.find(site => site.domain === "youtube.com");
-    if (!youtubeConfig) return;
-
-    const redirectConfig = youtubeConfig.selectors.find(s => s.name === "redirect home to subscriptions");
-    if (redirectConfig && redirectConfig.selected) {
-        redirectEnabled = true;
-        initializeRedirect();
-    }
-});
-
-// Keep the pause state in sync, so pausing or unpausing also applies to tabs that are already open
-chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName === "local" && changes.pausedTill) {
-        pausedTill = changes.pausedTill.newValue || 0;
-    }
-});
-
-// Redirect only if the feature is enabled and the blocker is not paused
-function shouldRedirect() {
-    return redirectEnabled && pausedTill <= new Date().getTime();
+function updateRedirectConfig(config) {
+  const youtubeConfig = Array.isArray(config)
+    ? config.find((site) => site.domain === "youtube.com")
+    : null;
+  const redirectConfig = youtubeConfig?.selectors?.find(
+    (selector) => selector.name === "redirect home to subscriptions"
+  );
+  redirectEnabled = redirectConfig?.selected === true;
 }
 
-function initializeRedirect() {
-    // Track the current URL
-    let lastUrl = location.href;
+function shouldRedirect() {
+  return redirectEnabled && pausedTill <= Date.now();
+}
 
-    // Function to handle URL changes
-    function handleUrlChange() {
-        // Only redirect if feature is enabled and not paused
-        if (shouldRedirect() && (location.pathname === "/" || location.pathname === "")) {
-            window.location.href = "https://www.youtube.com/feed/subscriptions";
-        }
+function handleUrlChange() {
+  if (!shouldRedirect()) return;
 
-        // Update the last URL
-        lastUrl = location.href;
-    }
+  if (location.pathname === "/" || location.pathname === "") {
+    window.location.href = "https://www.youtube.com/feed/subscriptions";
+  }
+}
 
-    // Intercept YouTube's History API usage (SPA navigation)
-    const originalPushState = history.pushState;
-    history.pushState = function () {
-        originalPushState.apply(this, arguments);
-        handleUrlChange();
-    };
+chrome.storage.local.get(["config", "pausedTill"], (store) => {
+  pausedTill = Number(store.pausedTill) || 0;
+  updateRedirectConfig(store.config);
+  handleUrlChange();
+});
 
-    const originalReplaceState = history.replaceState;
-    history.replaceState = function () {
-        originalReplaceState.apply(this, arguments);
-        handleUrlChange();
-    };
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
 
-    // Handle popstate events (back/forward navigation)
-    window.addEventListener('popstate', handleUrlChange);
+  let shouldUpdate = false;
+  if (changes.config) {
+    updateRedirectConfig(changes.config.newValue);
+    shouldUpdate = true;
+  }
+  if (changes.pausedTill) {
+    pausedTill = Number(changes.pausedTill.newValue) || 0;
+    shouldUpdate = true;
+  }
 
-    // Check on initial page load
+  if (shouldUpdate) handleUrlChange();
+});
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === "social-feed-blocker:navigation") {
     handleUrlChange();
+  }
+});
 
-    // Handle home button clicks more efficiently
-    function handleHomeButtonClicks() {
-        // Target the home button elements
-        document.body.addEventListener('click', function (e) {
-            // Only intercept if feature is enabled and not paused
-            if (!shouldRedirect()) return;
+window.addEventListener("popstate", handleUrlChange);
 
-            // Check if the clicked element or its parent is the home button
-            const clickedElement = e.target.closest('a[href="/"]');
-            if (clickedElement) {
-                e.preventDefault();
-                e.stopPropagation();
-                window.location.href = "https://www.youtube.com/feed/subscriptions";
-            }
-        }, true);
-    }
+function handleHomeButtonClicks(event) {
+  if (!shouldRedirect()) return;
 
-    // Run once DOM is ready
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', handleHomeButtonClicks);
-    } else {
-        handleHomeButtonClicks();
-    }
+  const clickedElement = event.target?.closest?.('a[href="/"]');
+  if (!clickedElement) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+  window.location.href = "https://www.youtube.com/feed/subscriptions";
+}
+
+function initializeHomeClickHandler() {
+  document.body?.addEventListener("click", handleHomeButtonClicks, true);
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initializeHomeClickHandler, { once: true });
+} else {
+  initializeHomeClickHandler();
 }
