@@ -97,6 +97,15 @@ async function handleSelectorChange(event) {
   }
 }
 
+// Keep the config names stable so existing preferences survive refreshes.
+function selectorLabelText(site, selector) {
+  if (site.name === "twitter") {
+    if (selector.name === "home page feed") return "Hide For you when redirect is on";
+    if (selector.name === "redirect home to following") return "Redirect Home to Following";
+  }
+  return selector.name;
+}
+
 function renderConfig(config) {
   configContainer.replaceChildren();
 
@@ -137,7 +146,7 @@ function renderConfig(config) {
       selectorCheckbox.addEventListener("change", handleSelectorChange);
 
       const selectorLabel = document.createElement("label");
-      selectorLabel.textContent = selector.name;
+      selectorLabel.textContent = selectorLabelText(item, selector);
       selectorLabel.setAttribute("for", selectorCheckbox.id);
 
       selectorItem.appendChild(selectorCheckbox);

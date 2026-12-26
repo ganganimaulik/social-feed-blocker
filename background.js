@@ -195,11 +195,14 @@ function matchesHostname(hostname, domain) {
     normalizedHostname.endsWith(`.${normalizedDomain}`);
 }
 
+// Keep this list in sync with youtube-redirect.js. Music and Studio have their own homepages.
+const youtubeHomeHosts = ["youtube.com", "www.youtube.com", "m.youtube.com"];
+
 function redirectYouTubeHome(details) {
   if (details.frameId !== 0) return;
 
   const url = new URL(details.url);
-  if (url.pathname !== "/" || !matchesHostname(url.hostname, "youtube.com")) return;
+  if (url.pathname !== "/" || !youtubeHomeHosts.includes(url.hostname)) return;
 
   chrome.storage.local.get(["config", "pausedTill"], ({ config, pausedTill }) => {
     const pausedTillTimestamp = Number(pausedTill) || 0;
@@ -222,7 +225,7 @@ function redirectYouTubeHome(details) {
 }
 
 chrome.webNavigation.onCompleted.addListener(redirectYouTubeHome, {
-  url: [{ hostSuffix: "youtube.com", pathEquals: "/" }],
+  url: youtubeHomeHosts.map((hostEquals) => ({ hostEquals, pathEquals: "/" })),
 });
 
 // Content scripts run in isolated worlds, so patching the page's History API

@@ -1,3 +1,5 @@
+const youtubeHomeHosts = ["youtube.com", "www.youtube.com", "m.youtube.com"];
+const isYouTubeVideoSite = youtubeHomeHosts.includes(location.hostname);
 let redirectEnabled = false;
 let pausedTill = 0;
 
@@ -12,7 +14,7 @@ function updateRedirectConfig(config) {
 }
 
 function shouldRedirect() {
-  return redirectEnabled && pausedTill <= Date.now();
+  return isYouTubeVideoSite && redirectEnabled && pausedTill <= Date.now();
 }
 
 function handleUrlChange() {
@@ -23,26 +25,10 @@ function handleUrlChange() {
   }
 }
 
-chrome.storage.local.get(["config", "pausedTill"], (store) => {
-  pausedTill = Number(store.pausedTill) || 0;
-  updateRedirectConfig(store.config);
+onBlockingChange((config, deadline) => {
+  pausedTill = Number(deadline) || 0;
+  updateRedirectConfig(config);
   handleUrlChange();
-});
-
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local") return;
-
-  let shouldUpdate = false;
-  if (changes.config) {
-    updateRedirectConfig(changes.config.newValue);
-    shouldUpdate = true;
-  }
-  if (changes.pausedTill) {
-    pausedTill = Number(changes.pausedTill.newValue) || 0;
-    shouldUpdate = true;
-  }
-
-  if (shouldUpdate) handleUrlChange();
 });
 
 chrome.runtime.onMessage.addListener((message) => {
